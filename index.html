@@ -1,0 +1,219 @@
+<!doctype html>
+<html lang="fr">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Mes cours audio</title>
+<style>
+:root{--bg:#f5f6f8;--card:#fff;--ink:#17202e;--mut:#5d687a;--line:#dde1e8;--acc:#2f4bd8;--rec:#c9283e}
+@media (prefers-color-scheme:dark){:root{--bg:#11151c;--card:#1a202a;--ink:#eef1f6;--mut:#a0aabc;--line:#2d3644;--acc:#8296ff;--rec:#ff5c70}}
+*{box-sizing:border-box}
+body{margin:0;background:var(--bg);color:var(--ink);font:16px/1.5 system-ui,sans-serif}
+main{max-width:760px;margin:auto;padding:24px 16px 48px}
+h1{margin:0 0 16px;font-size:1.6rem}h2{margin:0;font-size:1.25rem}
+button{font:inherit;color:inherit;background:var(--card);border:1px solid var(--line);border-radius:8px;padding:7px 13px;cursor:pointer}
+button:disabled{opacity:.45;cursor:not-allowed}
+:focus-visible{outline:3px solid var(--acc);outline-offset:2px}
+#tabs{display:flex;flex-wrap:wrap;gap:8px}
+#tabs button[aria-selected=true]{background:var(--acc);border-color:var(--acc);color:var(--bg);font-weight:600;opacity:1}
+.card{background:var(--card);border:1px solid var(--line);border-radius:14px;padding:18px;margin-top:16px}
+#panel{text-align:center}
+#go{margin:14px 0 6px;background:var(--rec);border-color:var(--rec);color:#fff;border-radius:99px;padding:14px 32px;font-weight:700;font-size:1.1rem}
+#time{font-size:2.2rem;font-variant-numeric:tabular-nums}
+meter{width:100%;height:14px}
+label{display:block;margin-top:10px;color:var(--mut)}
+.mut{color:var(--mut);font-size:.9rem}
+#msg{color:var(--rec);font-weight:600}
+#msg:empty{display:none}
+ul{list-style:none;padding:0;margin:8px 0 0}
+li{border-top:1px solid var(--line);padding:14px 0}
+li strong{overflow-wrap:anywhere}
+.actions{display:flex;flex-wrap:wrap;gap:8px;margin-top:8px}
+audio{width:100%;margin-top:8px}
+</style>
+</head>
+<body>
+<main>
+<h1>Mes cours audio</h1>
+<nav id="tabs" role="tablist" aria-label="Matières"></nav>
+<section class="card" id="panel">
+  <h2 id="subject"></h2>
+  <div id="time">00:00:00</div>
+  <meter id="level" min="0" max="1" value="0" aria-label="Niveau du micro"></meter>
+  <button id="go">● Enregistrer</button>
+  <label><input type="checkbox" id="voice" checked> Mettre les voix en avant</label>
+  <label><input type="checkbox" id="noise"> Réduction de bruit (à tester : peut effacer une voix éloignée)</label>
+  <p id="state" class="mut" aria-live="polite">Prêt.</p>
+  <p id="msg" role="alert"></p>
+</section>
+<section class="card">
+  <h2 id="listTitle"></h2>
+  <ul id="list"></ul>
+</section>
+<p class="mut">Les audios restent dans ce navigateur, sur cet appareil. Effacer les données du navigateur peut les supprimer : télécharge ceux que tu veux garder. Demande l'accord des personnes avant de les enregistrer.</p>
+</main>
+<script>
+const SUBJECTS=["Histoire-géographie","Mathématiques","Mathématiques expertes","AMC 1","AMC 2","Philosophie","Es-Physique","ES-SVT","Anglais","Espagnol"];
+const $=id=>document.getElementById(id);
+let current=SUBJECTS[0], rec=null, busy=false, db=null, renderNo=0, urls=[];
+const mem={recs:new Map(),chunks:new Map()}; // secours si le stockage est refusé
+
+const wait=r=>new Promise((ok,ko)=>{r.onsuccess=()=>ok(r.result);r.onerror=()=>ko(r.error)});
+function openDB(){return new Promise((ok,ko)=>{const r=indexedDB.open("cours-audio",1);
+  r.onupgradeneeded=()=>{r.result.createObjectStore("recs",{keyPath:"id"});r.result.createObjectStore("chunks",{keyPath:["id","n"]})};
+  r.onsuccess=()=>ok(r.result);r.onerror=()=>ko(r.error)})}
+function tx(stores,fn){return new Promise((ok,ko)=>{const t=db.transaction(stores,"readwrite");fn(t);t.oncomplete=ok;t.onabort=t.onerror=()=>ko(t.error)})}
+const warnStorage=()=>{$("msg").textContent="Sauvegarde impossible (espace plein ou navigateur restreint). Télécharge ton audio avant de fermer la page."};
+
+async function saveMeta(m){
+  try{await tx(["recs"],t=>t.objectStore("recs").put(m));mem.recs.delete(m.id)}
+  catch(e){mem.recs.set(m.id,m);warnStorage()}
+}
+async function saveChunk(id,n,data){
+  try{await tx(["chunks"],t=>t.objectStore("chunks").put({id,n,data}))}
+  catch(e){if(!mem.chunks.has(id))mem.chunks.set(id,[]);mem.chunks.get(id).push({id,n,data});warnStorage()}
+}
+async function allMeta(){
+  const m=new Map();
+  if(db)for(const r of await wait(db.transaction("recs").objectStore("recs").getAll()))m.set(r.id,r);
+  for(const [k,v] of mem.recs)m.set(k,v);
+  return [...m.values()];
+}
+const range=id=>IDBKeyRange.bound([id,0],[id,Infinity]);
+async function getBlob(m){
+  let c=db?await wait(db.transaction("chunks").objectStore("chunks").getAll(range(m.id))):[];
+  c=c.concat(mem.chunks.get(m.id)||[]).sort((a,b)=>a.n-b.n);
+  return new Blob(c.map(x=>x.data),{type:m.type});
+}
+async function remove(id){
+  if(db)await tx(["recs","chunks"],t=>{t.objectStore("recs").delete(id);t.objectStore("chunks").delete(range(id))});
+  mem.recs.delete(id);mem.chunks.delete(id);
+}
+
+const fmt=s=>[s/3600,s/60%60,s%60].map(v=>String(Math.floor(v)).padStart(2,"0")).join(":");
+
+function drawTabs(){
+  $("tabs").replaceChildren(...SUBJECTS.map(s=>{
+    const b=document.createElement("button");b.textContent=s;b.setAttribute("role","tab");
+    b.setAttribute("aria-selected",s===current);b.disabled=(!!rec||busy)&&s!==current;
+    b.onclick=()=>{current=s;drawTabs();render()};return b}));
+  $("subject").textContent=current;
+  $("voice").disabled=$("noise").disabled=!!rec||busy;
+}
+
+function button(label,fn){const b=document.createElement("button");b.textContent=label;
+  b.onclick=()=>Promise.resolve(fn()).catch(()=>{$("msg").textContent="L'action a échoué. Réessaie."});return b}
+
+async function render(){
+  const no=++renderNo;
+  const items=(await allMeta()).filter(m=>m.subject===current&&m.id!==rec?.meta.id).sort((a,b)=>b.id-a.id);
+  if(no!==renderNo)return;
+  urls.forEach(URL.revokeObjectURL);urls=[];
+  $("listTitle").textContent=`${current} : ${items.length} audio${items.length>1?"s":""}`;
+  if(!items.length){const li=document.createElement("li");li.className="mut";li.textContent="Aucun audio dans cette matière pour le moment.";$("list").replaceChildren(li);return}
+  $("list").replaceChildren(...items.map(m=>{
+    const li=document.createElement("li"),name=document.createElement("strong"),info=document.createElement("div"),act=document.createElement("div");
+    name.textContent=m.name;info.className="mut";info.textContent=m.done?"Durée : "+fmt(m.duration):"Enregistrement interrompu, récupéré (durée environ "+fmt(m.duration)+")";
+    act.className="actions";
+    const listen=button("▶ Écouter",async()=>{
+      listen.disabled=true;
+      const a=document.createElement("audio");a.controls=true;
+      const u=URL.createObjectURL(await getBlob(m));urls.push(u);
+      // Les fichiers enregistrés en direct n'ont pas de durée : on force son calcul.
+      a.onloadedmetadata=()=>{const play=()=>a.play().catch(()=>{});
+        if(a.duration===Infinity){a.ontimeupdate=()=>{a.ontimeupdate=null;a.currentTime=0;play()};a.currentTime=1e9}else play()};
+      a.src=u;li.append(a)});
+    act.append(listen,
+      button("⬇ Télécharger",async()=>{
+        const u=URL.createObjectURL(await getBlob(m)),a=document.createElement("a");
+        const ext=m.type.includes("mp4")?"m4a":m.type.includes("ogg")?"ogg":"webm";
+        a.href=u;a.download=`${m.subject} - ${m.name}`.replace(/[\\/:*?"<>|]/g,"-")+"."+ext;
+        document.body.append(a);a.click();a.remove();setTimeout(()=>URL.revokeObjectURL(u),60000)}),
+      button("Renommer",async()=>{const n=prompt("Nouveau nom :",m.name);if(n&&n.trim()){await saveMeta({...m,name:n.trim()});render()}}),
+      button("Supprimer",async()=>{if(confirm(`Supprimer « ${m.name} » ? C'est définitif.`)){await remove(m.id);render()}}));
+    li.append(name,info,act);return li}));
+}
+
+// Chaîne « voix » : coupe les grondements et les sifflements, renforce la clarté, égalise le volume.
+function buildChain(ctx,src,enhance){
+  if(!enhance)return src;
+  const filter=(type,f,q,g=0)=>{const n=ctx.createBiquadFilter();n.type=type;n.frequency.value=f;n.Q.value=q;n.gain.value=g;return n};
+  const comp=ctx.createDynamicsCompressor();
+  comp.threshold.value=-35;comp.knee.value=20;comp.ratio.value=4;comp.attack.value=.005;comp.release.value=.25;
+  const gain=ctx.createGain();gain.gain.value=1.4;
+  const limit=ctx.createDynamicsCompressor();
+  limit.threshold.value=-6;limit.knee.value=0;limit.ratio.value=20;limit.attack.value=.002;limit.release.value=.1;
+  const nodes=[filter("highpass",110,.7),filter("lowpass",7500,.7),filter("peaking",2500,.9,5),comp,gain,limit];
+  return nodes.reduce((a,n)=>(a.connect(n),n),src);
+}
+
+async function start(){
+  if(!navigator.mediaDevices?.getUserMedia||!window.MediaRecorder)throw new Error("unsupported");
+  let stream,ctx;
+  try{
+    stream=await navigator.mediaDevices.getUserMedia({audio:{echoCancellation:false,noiseSuppression:$("noise").checked,autoGainControl:true}});
+    ctx=new AudioContext();await ctx.resume();
+    const out=buildChain(ctx,ctx.createMediaStreamSource(stream),$("voice").checked);
+    const dest=ctx.createMediaStreamDestination(),an=ctx.createAnalyser();
+    out.connect(dest);out.connect(an);
+    const type=["audio/webm;codecs=opus","audio/mp4","audio/ogg;codecs=opus"].find(t=>MediaRecorder.isTypeSupported(t));
+    const mr=new MediaRecorder(dest.stream,{...(type&&{mimeType:type}),audioBitsPerSecond:64000});
+    const id=Date.now();
+    const meta={id,subject:current,name:"Cours du "+new Date(id).toLocaleString("fr-FR",{dateStyle:"short",timeStyle:"short"}),type:mr.mimeType||type||"audio/webm",duration:0,done:false};
+    const r={mr,stream,ctx,meta,queue:Promise.resolve(),n:0};
+    mr.ondataavailable=e=>{if(!e.data.size)return;const n=r.n++;
+      meta.duration=(Date.now()-id)/1000;const snap={...meta};
+      r.queue=r.queue.then(async()=>{await saveChunk(id,n,e.data);await saveMeta(snap)})};
+    mr.onstop=()=>finish(r);
+    mr.onerror=()=>{$("msg").textContent="Erreur du micro : l'enregistrement a été arrêté.";stop()};
+    stream.getAudioTracks()[0].onended=()=>{$("msg").textContent="Le micro a été coupé : l'enregistrement a été arrêté.";stop()};
+    await saveMeta({...meta});
+    mr.start(5000); // sauvegarde toutes les 5 secondes
+    rec=r;
+    const data=new Uint8Array(an.fftSize);
+    r.timer=setInterval(()=>{an.getByteTimeDomainData(data);
+      $("level").value=Math.min(1,Math.max(...data.map(v=>Math.abs(v-128)))/100);
+      $("time").textContent=fmt((Date.now()-id)/1000);
+      if(ctx.state!=="running")ctx.resume()},200);
+    keepAwake();
+    $("go").textContent="■ Arrêter";$("state").textContent="Enregistrement en cours… Garde cette page ouverte et l'écran allumé.";
+  }catch(e){stream?.getTracks().forEach(t=>t.stop());ctx?.close();throw e}
+}
+async function keepAwake(){try{const l=await navigator.wakeLock.request("screen");if(rec)rec.wake=l;else l.release()}catch(e){}}
+document.addEventListener("visibilitychange",()=>{if(rec&&!document.hidden)keepAwake()});
+
+function stop(){if(rec&&rec.mr.state!=="inactive"){busy=true;$("go").disabled=true;rec.mr.stop()}}
+async function finish(r){
+  busy=true;$("go").disabled=true;
+  clearInterval(r.timer);
+  r.meta.duration=(Date.now()-r.meta.id)/1000;
+  r.stream.getTracks().forEach(t=>t.stop());
+  await r.queue;
+  await saveMeta({...r.meta,done:true});
+  r.wake?.release();r.ctx.close();
+  rec=null;busy=false;
+  $("go").disabled=false;$("go").textContent="● Enregistrer";$("level").value=0;$("time").textContent="00:00:00";
+  $("state").textContent="Audio rangé dans « "+r.meta.subject+" ».";
+  drawTabs();render();
+}
+
+$("go").onclick=async()=>{
+  if(busy)return;
+  if(rec)return stop();
+  $("msg").textContent="";busy=true;$("go").disabled=true;drawTabs();$("state").textContent="Autorise l'accès au micro…";
+  try{await start()}
+  catch(e){$("state").textContent="Prêt.";
+    $("msg").textContent=e.name==="NotAllowedError"?"Accès au micro refusé. Autorise-le dans les réglages du navigateur, puis réessaie.":
+      e.name==="NotFoundError"?"Aucun micro détecté.":"Impossible de démarrer. Ouvre ce fichier dans une version récente de Chrome ou Edge."}
+  busy=false;$("go").disabled=false;drawTabs();render();
+};
+window.addEventListener("beforeunload",e=>{if(rec||mem.chunks.size){e.preventDefault();e.returnValue=""}});
+
+(async()=>{
+  drawTabs();$("go").disabled=true;
+  try{db=await openDB();navigator.storage?.persist?.().catch(()=>{})}catch(e){warnStorage()}
+  await render();$("go").disabled=false;
+})();
+</script>
+</body>
+</html>
